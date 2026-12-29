@@ -52,6 +52,9 @@
     private headers are as available as its public ones.
 */
 #include "rcheevos/rc_internal.h"
+#include <string.h>
+
+u32 ra_alloc_largest(void);   /* ra_alloc.c */
 
 /*
     retail/cardenginei/arm9_ra/source/cardengine.c -- the watchlist's own validation and
@@ -471,6 +474,20 @@ const void* ra_rc_text(void) {
 }
 static u8    defCount;
 static u8    defIndex;
+
+/*
+    Activation order: longest definition first. Parsing needs far more memory while it runs than it
+    keeps, so the biggest one has to go in while the arena is still empty. Chrono Trigger's set
+    ended on a 3887 character definition, ran out there, and rcheevos does not check: Data Abort.
+*/
+static u8    defOrder[RA_DEFS_MAX_LINES];
+
+/*
+    Refused rather than attempted when the largest free block is under this, for the same reason.
+    Measured on that definition: about 16 bytes of arena per character.
+*/
+#define RA_RC_PARSE_RESERVE  2048
+#define RA_RC_PARSE_PER_CHAR 18
 static u8    activatedCount;
 static int   defFirstError;
 
@@ -1457,6 +1474,18 @@ static u8 ra_rc_prepare(raSnapshot* snapshot) {
 		}
 	}
 
+	/* Stable insertion sort: equal lengths keep the set's own order. */
+	for (i = 0; i < defCount; i++) {
+		const size_t length = strlen(defLines[i]);
+		u8 at = i;
+
+		while (at > 0 && strlen(defLines[defOrder[at - 1]]) < length) {
+			defOrder[at] = defOrder[at - 1];
+			at--;
+		}
+		defOrder[at] = i;
+	}
+
 	defIndex       = 0;
 	defFirstError  = RC_OK;
 	activatedCount = 0;
@@ -1557,8 +1586,8 @@ static u8 ra_rc_activate_next(raSnapshot* snapshot) {
 	for (;;) {
 	/* Skip watch lines; ra_rc_prepare() already dealt with them. */
 	while (defIndex < defCount
-	    && defLines[defIndex][0] == 'W'
-	    && (defLines[defIndex][1] == ':' || defLines[defIndex][1] == '2')) {
+	    && defLines[defOrder[defIndex]][0] == 'W'
+	    && (defLines[defOrder[defIndex]][1] == ':' || defLines[defOrder[defIndex]][1] == '2')) {
 		defIndex++;
 	}
 
@@ -1566,7 +1595,7 @@ static u8 ra_rc_activate_next(raSnapshot* snapshot) {
 		break;
 	}
 	{
-		line = defIndex;
+		line = defOrder[defIndex];
 		defIndex++;
 
 		/*
@@ -1577,8 +1606,13 @@ static u8 ra_rc_activate_next(raSnapshot* snapshot) {
 		    initMaxLines is what says whether that held.
 		*/
 		startLine = RA_VCOUNT;
-		one = rc_runtime_activate_achievement(
-			&runtime, defIds[line], defLines[line], 0, 0);
+		if (ra_alloc_largest() < RA_RC_PARSE_RESERVE
+		                         + RA_RC_PARSE_PER_CHAR * strlen(defLines[line])) {
+			one = RC_OUT_OF_MEMORY;
+		} else {
+			one = rc_runtime_activate_achievement(
+				&runtime, defIds[line], defLines[line], 0, 0);
+		}
 		spent = (u16)((RA_VCOUNT - startLine + RA_SCANLINES_PER_FRAME)
 		              % RA_SCANLINES_PER_FRAME);
 

@@ -260,6 +260,8 @@ static void raWifiSync(void) {
     written in both modes and is not affected by any of this -- see raConfig.verboseLog.
 */
 static u8  raVerbose;
+/* sync=0 and not verbose: an offline boot has nothing to report, so it prints nothing. */
+static u8  raSilent;
 
 /*
     The quiet screen's layout, as rows below wherever this block starts. Everything is centred and
@@ -407,7 +409,9 @@ static void raWifiStep(u8 step, const char* caption) {
 	    caption is 26, so one line carrying both wraps mid-word on a 32-column console -- which looks
 	    worse than anything else considered here.
 	*/
-	iprintf("%s\n %s\n", caption, bar);
+	if (!raSilent) {
+		iprintf("%s\n %s\n", caption, bar);
+	}
 }
 
 /*
@@ -437,7 +441,9 @@ static void raWifiEssentialPal(const char* colour, const char* fmt, ...) {
 	vsniprintf(line, sizeof(line), fmt, args);
 	va_end(args);
 
-	iprintf("%s%s\x1b[37m\n", colour, line);
+	if (!raSilent) {
+		iprintf("%s%s\x1b[37m\n", colour, line);
+	}
 }
 
 #define raWifiEssential(...)  raWifiEssentialPal("", __VA_ARGS__)
@@ -2257,7 +2263,6 @@ bool raWifiShutdown(void) {
 		          "not booting: its card IRQ may still be live.\n");
 		return false;
 	}
-	fifoGetValue32(RA_WIFI_ARM7_STOP_CHANNEL);
 	raWifiLog("ARM7            deinitted\n");
 
 	/*
@@ -2395,7 +2400,56 @@ static void raWifiStageSession(int hardcore, u8 refusal, int overlay, u8 queue, 
 	}
 }
 
+/*
+    The radio and the game do not share a boot. On the console this was found on, a game started
+    after the radio had been up loops for ever (Chrono Trigger, first gate cutscene), even with the
+    wireless registers put back. So the radio comes up only when there is something to move, and
+    that boot ends by asking for the console to be switched off instead of starting the game.
+
+    <hash>.ok records that the server has been asked about this ROM, so that a ROM it does not know,
+    which never gets a cache, is not asked about on every boot.
+*/
+static void raWifiMarkerPath(char* out, size_t outSize, bool sdFound) {
+	sniprintf(out, outSize, "%s/%s.ok",
+	          sdFound ? RA_CACHE_DIR : RA_CACHE_DIR_FAT, romHash);
+}
+
+static bool raWifiNeedsSync(const raConfig* cfg, bool sdFound) {
+	char   path[96];
+	FILE*  f;
+	size_t got;
+
+	if (!romHash[0]) {
+		return false;
+	}
+	raWifiCachePath(path, sizeof(path), sdFound);
+	f = fopen(path, "rb");
+	if (!f) {
+		raWifiMarkerPath(path, sizeof(path), sdFound);
+		f = fopen(path, "rb");
+	}
+	if (!f) {
+		return true;
+	}
+	fclose(f);
+
+	if (!cfg->submit) {
+		return false;
+	}
+	f = fopen(sdFound ? RA_QUEUE_PATH : RA_QUEUE_PATH_FAT, "rb");
+	if (!f) {
+		return false;
+	}
+	got = fread(file, 1, sizeof(file), f);
+	fclose(f);
+
+	memset(&q, 0, sizeof(q));
+	raQueueScan(&q, file, (int)got);
+	return q.count > 0;
+}
+
 void raWifiProbe(bool sdFound, const char* ndsPath, bool cheatsOn) {
+	bool syncOnly = false;
 	raWifiSdFound = sdFound;
 	static raConfig config;
 	int             stage;
@@ -2418,6 +2472,7 @@ void raWifiProbe(bool sdFound, const char* ndsPath, bool cheatsOn) {
 	*/
 	raConfigRead(sdFound ? RA_CFG_PATH : RA_CFG_PATH_FAT, &config);
 	raVerbose = config.verboseLog;
+	raSilent  = !config.sync && !config.verboseLog;
 
 	if (raVerbose) {
 		iprintf("\x1b[33mnds-bootstrap RA WiFi, step 3\x1b[37m\n");
@@ -2435,7 +2490,9 @@ void raWifiProbe(bool sdFound, const char* ndsPath, bool cheatsOn) {
 		*/
 		raWifiLog("console          %ux%u, map %s\n",
 		          raWidth, RA_ROWS_VISIBLE, raHasMap ? "yes" : "no");
-		iprintf("\x1b[33mRetroAchievements\x1b[37m\n");
+		if (!raSilent) {
+			iprintf("\x1b[33mRetroAchievements\x1b[37m\n");
+		}
 	}
 
 	raWifiVerdictReset(&verdict);
@@ -2555,11 +2612,19 @@ void raWifiProbe(bool sdFound, const char* ndsPath, bool cheatsOn) {
 	    Everything the game does still happens: rcheevos evaluates the cached set, the notification draws,
 	    and an unlock is queued to the card for whichever later boot has sync on.
 	*/
+	if (config.sync) {
+		scanKeys();
+		if (!config.usable || (keysHeld() & KEY_SELECT) || !raWifiNeedsSync(&config, sdFound)) {
+			config.sync = 0;
+		}
+	}
+
 	if (!config.sync) {
-		raWifiLog("\n\x1b[33msync=0 in ra.cfg -- the radio stays off\x1b[37m\n");
-		raWifiEssential("Wi-Fi off (sync=0)");
+		raWifiLog("\n\x1b[33mnothing to sync, or sync turned off -- the radio stays off\x1b[37m\n");
+		raWifiEssential("Playing offline");
 		goto done;
 	}
+	syncOnly = true;
 
 	raWifiStep(RA_STEP_WIFI, "Connecting to Wi-Fi");
 	raWifiLog("\n-- the ARM7 half --\n");
@@ -2897,6 +2962,18 @@ done:
 		raWifiSync();
 	}
 
+	if (syncOnly && verdict.loggedIn && (verdict.patched || !verdict.identified)) {
+		char  path[96];
+		FILE* marker;
+
+		mkdir(sdFound ? RA_CACHE_DIR : RA_CACHE_DIR_FAT, 0777);
+		raWifiMarkerPath(path, sizeof(path), sdFound);
+		marker = fopen(path, "wb");
+		if (marker) {
+			fclose(marker);
+		}
+	}
+
 #if RA_WIFI_BOOTS_GAME
 	/*
 	    Mode 2: give the radio back and return, and the launcher goes on to boot the game with the
@@ -2931,6 +3008,17 @@ done:
 	if (logFile) {
 		fclose(logFile);
 		logFile = 0;
+	}
+	if (syncOnly) {
+		iprintf("\n%s\n", verdict.loggedIn ? "\x1b[32mSync done.\x1b[37m"
+		                                  : "\x1b[31mSync failed.\x1b[37m");
+		iprintf("Turn the console off, then\nstart the game again.\n");
+		if (!verdict.loggedIn) {
+			iprintf("Hold SELECT while starting\nto play without syncing.\n");
+		}
+		while (1) {
+			swiWaitForVBlank();
+		}
 	}
 	return;
 #else

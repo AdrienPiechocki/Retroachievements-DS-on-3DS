@@ -1896,6 +1896,31 @@ static __attribute__((noinline)) void raUnlockDrain(void) {
 	raUnlockPendingCount = 0;
 	leaveCriticalSection(oldIME);
 }
+
+/*
+    And without anybody opening a menu: about half a second after an unlock, once the card is not
+    being read. Not on the frame it fires -- that is the case that froze a game. Without this an
+    unlock is lost if the console is switched off or left through HOME.
+*/
+#define RA_DRAIN_QUIET_FRAMES 30
+
+static u8 raQuietFrames;
+
+static __attribute__((noinline)) void raUnlockDrainWhenQuiet(void) {
+	if (raUnlockPendingCount == 0 || readOngoing) {
+		raQuietFrames = 0;
+		return;
+	}
+	if (raQuietFrames < RA_DRAIN_QUIET_FRAMES) {
+		raQuietFrames++;
+		return;
+	}
+	if (tryLockMutex(&saveMutex)) {
+		raUnlockDrain();
+		unlockMutex(&saveMutex);
+		raQuietFrames = 0;
+	}
+}
 #endif
 
 static bool start_cardRead_arm9(void) {
@@ -2421,6 +2446,10 @@ void myIrqHandlerVBlank(void) {
 		unlockMutex(&saveMutex);
 		}
 	}
+
+	#ifndef TWLSDK
+	raUnlockDrainWhenQuiet();
+	#endif
 
 	if (afterSwapTimer > 0) {
 		if (afterSwapTimer == 60*3) {
