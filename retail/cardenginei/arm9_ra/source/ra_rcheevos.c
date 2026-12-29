@@ -1695,7 +1695,7 @@ static u8 ra_rc_activate_next(raSnapshot* snapshot) {
 */
 /*
     rc_runtime_do_frame(), with the trigger loop divided into `parts` slices and only slice `slice`
-    evaluated. Memrefs are updated on every call regardless.
+    evaluated. Memrefs are updated on slice 0 only.
 
     **Reimplemented here rather than patched into rcheevos, because rcheevos is a submodule** pinned
     at RetroAchievements' own v12.4.0. A change to its working tree belongs to no commit this project
@@ -1727,8 +1727,12 @@ static void ra_rc_do_frame_slice(u8 slice, u8 parts) {
 	    Timed on its own, because it is the one part of this function no slice count can shrink: every
 	    memref is updated on every call. Whole-frame readings on two games put this at roughly half
 	    the cost and that was arithmetic on two data points -- this is the measurement.
+
+	    Only when a cycle of slices starts: every trigger must see the same values and the same
+	    deltas. Updating them on every call lost the one-update transitions for all the triggers
+	    outside the current slice, so on a large set most unlocks never fired.
 	*/
-	{
+	if (slice == 0) {
 		const u16 mrStart = RA_VCOUNT;
 		u16 mrLines;
 
