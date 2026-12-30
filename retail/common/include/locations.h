@@ -269,6 +269,20 @@
 #define CARDENGINEI_ARM9_RA_SESSION_REFUSAL_OFFSET   0x5
 #define CARDENGINEI_ARM9_RA_SESSION_REFUSED_CHEATS   1
 #define CARDENGINEI_ARM9_RA_CHEATS_MIN_BYTES         4
+/*
+    Room left for a set's text: the definitions' reservation minus the three blocks above that live
+    in the top of it, the header and the terminator. Every writer of a set uses this one number.
+*/
+#define CARDENGINEI_ARM9_RA_DEFS_TEXT_MAX            (CARDENGINEI_ARM9_RA_DEFS_MAX \
+                                                      - CARDENGINEI_ARM9_RA_PENDING_MAX \
+                                                      - CARDENGINEI_ARM9_RA_VIEWER_MAX \
+                                                      - CARDENGINEI_ARM9_RA_SESSION_MAX \
+                                                      - CARDENGINEI_ARM9_RA_DEFS_HEADER - 1)
+/*
+    Arena that must be free to parse a condition of `len` characters; rcheevos does not check its
+    allocations. Measured peaks: up to 17 bytes a character on short ones, 13.2 past 4000.
+*/
+#define CARDENGINEI_ARM9_RA_PARSE_NEED(len)          (2048 + ((len) > 4000 ? 15 : 18) * (len))
 #define CARDENGINEI_ARM9_RA_SESSION_BUFFERED_LOCATION (CARDENGINEI_ARM9_RA_BUFFERED_LOCATION + 0x38200)
 #define CARDENGINEI_ARM9_RA_SESSION_LOCATION         (CARDENGINEI_ARM9_RA_VIEWER_LOCATION \
                                                       - CARDENGINEI_ARM9_RA_SESSION_MAX)

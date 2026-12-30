@@ -986,7 +986,9 @@ typedef struct raNetStream {
 /* Enough of the reply after an odd id to show its Title, Points, Flags and Type. */
 #define RA_ODD_CONTEXT_MAX 240
 
+#ifndef RA_PATCH_MEMADDR_MAX
 #define RA_PATCH_MEMADDR_MAX 8192
+#endif
 
 /*
     Bytes kept of an achievement's Title, terminator included -- so 31 characters.

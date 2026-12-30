@@ -27,6 +27,7 @@
 
 #include "ra_wifi.h"
 #include "locations.h"
+#include "rc_runtime_types.h"
 
 #ifndef API
 #define API "https://retroachievements.org"
@@ -37,8 +38,8 @@
 #define QUEUE      ROOT "/ra_unlocks.txt"
 #define QUEUE_BAK  ROOT "/ra_unlocks.bak"
 #define ROM_DIR    ROOT "/roms/nds"
-#define BLOCK_MAX  (CARDENGINEI_ARM9_RA_DEFS_MAX - CARDENGINEI_ARM9_RA_DEFS_HEADER)
-#define SKIP_MAX   128
+#define BLOCK_MAX  0x7FFFF   /* la liste entière, avant le choix */
+#define SKIP_MAX   200
 
 static CURL* curl;
 static char  user[40], userEncoded[120], token[64];
@@ -197,6 +198,384 @@ static u32 noDate(u32 id) {
 	return 0;
 }
 
+/*
+    Une liste trop grande pour la mémoire rapide du jeu : le joueur choisit les succès suivis. Le
+    choix est gardé dans <hash>.sel. Le résultat tient toujours dans RA_TEXT_MAX et RA_PICK_LINES.
+*/
+#define RA_TEXT_MAX   CARDENGINEI_ARM9_RA_DEFS_TEXT_MAX
+#define RA_PICK_LINES 200   /* RA_DEFS_MAX_LINES du cardengine ; le menu en jeu en liste 128 */
+/*
+    Mémoire de calcul des succès : la fenêtre en offre environ 134 Ko. rcheevos demande en plus, le
+    temps d'analyser une condition, une marge (CARDENGINEI_ARM9_RA_PARSE_NEED), les plus longues d'abord.
+*/
+#define RA_MEM_MAX    (128 * 1024)
+
+typedef struct {
+	const char* line;   /* dans le bloc, sans le saut de ligne */
+	u32 length;         /* place prise dans la liste du jeu, saut de ligne compris */
+	u32 whole;          /* la ligne reçue, avec la description */
+	u32 memory, chars;  /* coût rcheevos, longueur de la condition */
+	u32 id;
+	char earned, on;
+} raPick;
+
+static raPick picks[256];
+static int    pickCount;
+static int    pickShort;        /* la place manque : seuls le numéro et la condition partent */
+static u32    pickBytes, pickOn, pickMemory;
+static int    pickOrder[256];   /* conditions les plus longues d'abord, comme en jeu */
+
+/* Les succès cochés tiennent-ils en mémoire, chargés dans l'ordre du jeu ? */
+static int pickFits(void) {
+	u32 used = 0;
+	int i;
+
+	for (i = 0; i < pickCount; i++) {
+		const raPick* const p = &picks[pickOrder[i]];
+
+		if (!p->on) {
+			continue;
+		}
+		if (used + CARDENGINEI_ARM9_RA_PARSE_NEED(p->chars) > RA_MEM_MAX) {
+			return 0;
+		}
+		used += p->memory;
+	}
+	return used <= RA_MEM_MAX;
+}
+
+static void pickCost(raPick* p) {
+	static char condition[RA_PATCH_MEMADDR_MAX];
+	const char* at = memchr(p->line, ':', p->whole);
+	size_t n = 0;
+	int size;
+
+	p->memory = p->chars = 0;
+	if (p->earned || !at) {
+		return;
+	}
+	for (at++; at < p->line + p->whole - 1 && *at != '\t' && n + 1 < sizeof(condition); at++) {
+		condition[n++] = *at;
+	}
+	condition[n] = 0;
+	size = rc_trigger_size(condition);
+	p->chars  = (u32)n;
+	p->memory = (size > 0) ? (u32)size : RA_MEM_MAX + 1;   /* illisible : jamais coché */
+}
+
+static void pickParse(const char* block, u32 used) {
+	u32 at = 0;
+
+	pickCount = 0;
+	pickShort = 0;
+	pickBytes = pickOn = pickMemory = 0;
+	while (at < used && pickCount < 256) {
+		raPick* const p = &picks[pickCount];
+		u32 end = at;
+
+		while (end < used && block[end] != '\n') {
+			end++;
+		}
+		p->line   = block + at;
+		p->whole  = end - at + 1;
+		p->length = p->whole;
+		p->earned = (block[at] == '#');
+		p->id     = (u32)strtoul(block + at + (p->earned ? 2 : 0), NULL, 10);
+		p->on     = 0;
+		if (end > at) {
+			int k = pickCount;
+
+			pickCost(p);
+			while (k > 0 && picks[pickOrder[k - 1]].chars < p->chars) {
+				pickOrder[k] = pickOrder[k - 1];
+				k--;
+			}
+			pickOrder[k] = pickCount++;
+		}
+		at = end + 1;
+	}
+}
+
+/*
+    Le succès est validé par son numéro : quand la place manque, le jeu ne reçoit que « id:condition »,
+    trois champs vides, et des adresses sans leurs zéros de tête (0xH001c0052 = 0xH1c0052). Titres et
+    descriptions restent à l'écran de RA Sync. Renvoie la longueur ; out peut être nul.
+*/
+static u32 pickCompact(const raPick* p, char* out) {
+	const char* at  = p->line;
+	const char* end = p->line + p->whole - 1;
+	u32 n = 0;
+
+#define PUT(c) do { const char put = (c); if (out) out[n] = put; n++; } while (0)
+	while (at < end && *at != '\t') {
+		if (at + 2 < end && at[0] == '0' && at[1] == 'x') {
+			PUT(*at++);
+			PUT(*at++);
+			if (*at == ' ' || (isalpha((unsigned char)*at) && !isxdigit((unsigned char)*at))) {
+				PUT(*at++);
+			}
+			while (at + 1 < end && *at == '0' && isxdigit((unsigned char)at[1])) {
+				at++;
+			}
+			continue;
+		}
+		PUT(*at++);
+	}
+	PUT('\t');
+	PUT('\t');
+	PUT('\t');
+	PUT('\n');
+#undef PUT
+	return n;
+}
+
+/* Recompte la place en version courte, rien de coché. Les obtenus ne partent plus. */
+static void pickShorten(void) {
+	int i;
+
+	pickShort = 1;
+	for (i = 0; i < pickCount; i++) {
+		picks[i].length = pickCompact(&picks[i], NULL);
+		picks[i].on     = 0;
+	}
+	pickBytes = pickOn = pickMemory = 0;
+}
+
+static int pickToggle(int i) {
+	raPick* const p = &picks[i];
+
+	if (p->on) {
+		p->on = 0;
+		pickBytes -= p->length;
+		pickMemory -= p->memory;
+		pickOn--;
+		return 1;
+	}
+	if (p->earned || pickBytes + p->length > RA_TEXT_MAX || pickOn >= RA_PICK_LINES) {
+		return 0;
+	}
+	p->on = 1;
+	if (!pickFits()) {
+		p->on = 0;
+		return 0;
+	}
+	pickMemory += p->memory;
+	pickBytes += p->length;
+	pickOn++;
+	return 1;
+}
+
+/*
+    Coche en plus tout ce qui tient, dans l'ordre de la liste (souvent celui du jeu) : un succès trop
+    gros pour la place restante est sauté. Ce qui est déjà coché le reste.
+*/
+static void pickFill(void) {
+	int i;
+
+	for (i = 0; i < pickCount; i++) {
+		if (!picks[i].on) {
+			pickToggle(i);
+		}
+	}
+}
+
+/*
+    Le choix précédent, sinon les premiers de la liste qui tiennent. Si un succès choisi a été obtenu
+    depuis, sa place revient aux suivants de la liste ; sinon rien n'est ajouté.
+*/
+static void pickDefaults(const char* path) {
+	FILE* f = fopen(path, "r");
+	int i;
+
+	if (f) {
+		unsigned long id;
+		int freed = 0;
+
+		while (fscanf(f, "%lu", &id) == 1) {
+			for (i = 0; i < pickCount; i++) {
+				if (picks[i].id == id && picks[i].earned) {
+					freed = 1;
+				} else if (picks[i].id == id && !picks[i].on) {
+					pickToggle(i);
+				}
+			}
+		}
+		fclose(f);
+		if (freed) {
+			pickFill();
+		}
+		return;
+	}
+	for (i = 0; i < pickCount; i++) {
+		pickToggle(i);
+	}
+}
+
+/* Les cochés d'abord, puis les obtenus tant qu'il reste de la place. */
+static u32 pickWrite(char* out) {
+	u32 used = 0, lines = 0;
+	int pass, i;
+
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < pickCount; i++) {
+			const raPick* const p = &picks[i];
+
+			if ((pass ? (!p->earned || pickShort) : !p->on)
+			 || used + p->length > RA_TEXT_MAX || lines >= RA_PICK_LINES) {
+				continue;
+			}
+			if (pickShort) {
+				pickCompact(p, out + used);
+			} else {
+				memcpy(out + used, p->line, p->length - 1);
+				out[used + p->length - 1] = '\n';
+			}
+			used += p->length;
+			lines++;
+		}
+	}
+	return used;
+}
+
+#ifdef __3DS__
+/* Le champ n (0 = condition, 1 = titre, 2 = points, 3 = description), en ASCII. */
+static void pickField(const raPick* p, int n, char* out, size_t size) {
+	const char* at = p->line;
+	const char* end = p->line + p->whole - 1;
+	size_t o = 0;
+
+	while (at < end && n > 0) {
+		if (*at++ == '\t') {
+			n--;
+		}
+	}
+	for (; at < end && *at != '\t' && o + 1 < size; at++) {
+		const unsigned char c = (unsigned char)*at;
+
+		if (c >= 0x80 && c < 0xC0) {
+			continue;
+		}
+		out[o++] = (c < 0x80) ? (char)c : '?';
+	}
+	out[o] = 0;
+}
+
+static void pickScreen(const char* name) {
+	int list[256], n = 0, at = 0, top = 0, full = 0, i;
+
+	for (i = 0; i < pickCount; i++) {
+		if (!picks[i].earned) {
+			list[n++] = i;
+		}
+	}
+	if (!n) {
+		return;
+	}
+	hidSetRepeatParameters(20, 4);
+	consoleClear();
+	while (aptMainLoop()) {
+		char title[48], points[8], text[200];
+		u32 down, repeat;
+
+		if (at < top) {
+			top = at;
+		}
+		if (at >= top + 18) {
+			top = at - 17;
+		}
+		printf("\x1b[1;1H%.49s\x1b[K\n", name);
+		printf("Suivis %lu/%d Texte %lu/%lu Mem %lu/%dK\x1b[K\n", (unsigned long)pickOn, RA_PICK_LINES,
+		       (unsigned long)pickBytes, (unsigned long)RA_TEXT_MAX,
+		       (unsigned long)((pickMemory + 1023) / 1024), RA_MEM_MAX / 1024);
+		printf("%s\x1b[K\n", !full ? "" : (pickOn >= RA_PICK_LINES)
+		       ? "MAXIMUM DE SUCCES : decoche un autre"
+		       : (pickBytes + picks[list[at]].length > RA_TEXT_MAX)
+		       ? "PLUS DE TEXTE : decoche un autre" : "PLUS DE MEMOIRE : decoche un autre");
+		for (i = top; i < top + 18; i++) {
+			if (i >= n) {
+				printf("\x1b[K\n");
+				continue;
+			}
+			pickField(&picks[list[i]], 1, title, sizeof(title));
+			printf("%c[%c] %-36.36s %4lu.%luK\x1b[K\n", i == at ? '>' : ' ', picks[list[i]].on ? 'x' : ' ',
+			       title, (unsigned long)(picks[list[i]].memory / 1024),
+			       (unsigned long)(picks[list[i]].memory % 1024 * 10 / 1024));
+		}
+		pickField(&picks[list[at]], 3, text, sizeof(text));
+		pickField(&picks[list[at]], 2, points, sizeof(points));
+		/* La description change de longueur : ses lignes sont vidées d'abord. */
+		for (i = 22; i <= 28; i++) {
+			printf("\x1b[%d;1H\x1b[2K", i);
+		}
+		printf("\x1b[23;1H%s pts - %.150s", points, text);
+		printf("\x1b[29;1HA cocher Y max X vider <> page START valider");
+		show();
+		do {
+			show();
+			hidScanInput();
+			down   = hidKeysDown();
+			repeat = hidKeysDownRepeat();
+		} while (!(down & (KEY_A | KEY_X | KEY_Y | KEY_START)) && !(repeat & (KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT))
+		         && aptMainLoop());
+		full = 0;
+		if (down & KEY_START) {
+			break;
+		}
+		if (down & KEY_A) {
+			full = !pickToggle(list[at]);
+		}
+		if (down & KEY_Y) {
+			pickFill();
+		}
+		if (down & KEY_X) {
+			for (i = 0; i < n; i++) {
+				if (picks[list[i]].on) {
+					pickToggle(list[i]);
+				}
+			}
+		}
+		if (repeat & KEY_UP)    at--;
+		if (repeat & KEY_DOWN)  at++;
+		if (repeat & KEY_LEFT)  at -= 18;
+		if (repeat & KEY_RIGHT) at += 18;
+		if (at < 0)  at = 0;
+		if (at >= n) at = n - 1;
+	}
+	consoleClear();
+}
+#endif
+
+/* Réduit block sur place ; renvoie sa nouvelle longueur. */
+static u32 pickSet(char* block, const char* hash, const char* name, int choose) {
+	static char out[RA_TEXT_MAX + 1];
+	char path[160];
+	FILE* f;
+	u32 length;
+	int i;
+
+	snprintf(path, sizeof(path), CACHE_DIR "/%s.sel", hash);
+	if (choose) {
+		pickDefaults(path);
+#ifdef __3DS__
+		pickScreen(name);
+#endif
+	}
+	f = choose ? fopen(path, "w") : NULL;
+	if (f) {
+		for (i = 0; i < pickCount; i++) {
+			if (picks[i].on) {
+				fprintf(f, "%lu\n", (unsigned long)picks[i].id);
+			}
+		}
+		fclose(f);
+	}
+	length = pickWrite(out);
+	memcpy(block, out, length);
+	printf("%.38s\n  %lu succes suivis%s\n", name, (unsigned long)pickOn,
+	       choose ? " (ton choix)" : ", en version courte");
+	return length;
+}
+
 static void fetchSet(const char* romPath, const char* name) {
 	static char       block[BLOCK_MAX + 1];
 	static raPatch    patch;
@@ -206,6 +585,7 @@ static void fetchSet(const char* romPath, const char* name) {
 	u32 game = 0;
 	int count = 0;
 	long status = 0;
+	u32 length;
 
 	printf("\n%.38s\n", name);
 	show();
@@ -242,8 +622,47 @@ static void fetchSet(const char* romPath, const char* name) {
 		return;
 	}
 	snprintf(cache, sizeof(cache), CACHE_DIR "/%s.txt", hash);
-	if (writeFile(cache, block, patch.used)) {
-		printf("  %u succes prets, %d deja obtenus\n", patch.kept, count > 0 ? count : 0);
+	length = patch.used;
+	pickParse(block, length);
+	{
+		int i, pass, fits = (length <= RA_TEXT_MAX);
+
+		/* Entière, puis en version courte, et seulement ensuite à toi de choisir. */
+		for (pass = 0; pass < 2; pass++) {
+			if (pass) {
+				pickShorten();
+				fits = 1;
+			}
+			for (i = 0; i < pickCount && fits; i++) {
+				if (!picks[i].earned) {
+					fits = pickToggle(i);
+				}
+			}
+			if (fits) {
+				break;
+			}
+		}
+		if (pass) {
+			const int choose = !fits;
+
+			pickShorten();   /* repart de zéro */
+			if (!choose) {
+				for (i = 0; i < pickCount; i++) {
+					if (!picks[i].earned) {
+						pickToggle(i);
+					}
+				}
+			}
+			length = pickSet(block, hash, name, choose);
+		}
+	}
+	if (writeFile(cache, block, length)) {
+		if (length == patch.used) {
+			printf("  %u succes prets, %d deja obtenus\n", patch.kept, count > 0 ? count : 0);
+		}
+		if (patch.dropped) {
+			printf("  %u succes sans place\n", patch.dropped);
+		}
 	} else {
 		printf("  ecriture impossible\n");
 	}
@@ -305,6 +724,8 @@ int main(void) {
 
 	gfxInitDefault();
 	consoleInit(GFX_TOP, NULL);
+	/* La console écrit dans une seule image : en alterner deux fait clignoter. */
+	gfxSetDoubleBuffering(GFX_TOP, false);
 	printf("RA Sync\n\n");
 	socket = memalign(0x1000, 0x100000);
 	if (socket && R_SUCCEEDED(socInit(socket, 0x100000))) {

@@ -2286,9 +2286,9 @@ int main(void) {
 			    quietly become the real limit instead. RA strings run from tens to a few
 			    hundred characters, so 255 average is the number to know.
 			*/
-			CHECK(RA_DEFS_MAX_LINES == 128);
+			CHECK(RA_DEFS_MAX_LINES == 200);
 			CHECK((CARDENGINEI_ARM9_RA_DEFS_MAX - CARDENGINEI_ARM9_RA_DEFS_HEADER)
-			      / RA_DEFS_MAX_LINES >= 200);
+			      / RA_DEFS_MAX_LINES >= 160);
 
 			*(u32*)block = 0;
 			ra_watch_clear();

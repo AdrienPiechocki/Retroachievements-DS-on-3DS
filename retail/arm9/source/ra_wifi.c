@@ -1771,11 +1771,7 @@ static void raWifiFetchPatch(const raConfig* cfg) {
 	    written by a scanner that fills whatever it is given, so the only thing standing between a
 	    large set and those three structures is this number.
 	*/
-	const u32      blockMax = CARDENGINEI_ARM9_RA_DEFS_MAX
-	                          - CARDENGINEI_ARM9_RA_PENDING_MAX
-	                          - CARDENGINEI_ARM9_RA_VIEWER_MAX
-	                          - CARDENGINEI_ARM9_RA_SESSION_MAX
-	                          - CARDENGINEI_ARM9_RA_DEFS_HEADER - 1;
+	const u32      blockMax = CARDENGINEI_ARM9_RA_DEFS_TEXT_MAX;
 	raNetProgress  p;
 	int            got;
 
@@ -2157,6 +2153,75 @@ static void raWifiCacheWrite(bool sdFound) {
     half-written block is never mistaken for a whole one. Used when the fetch did not happen or did not
     work, which is the case the cache exists for.
 */
+/*
+    An unlock still waiting to be sent is already earned: its record becomes an earned one (`#!id`,
+    no condition), so the game does not test it again. Compacted in place; a record only shrinks.
+*/
+static void raWifiDropQueued(bool sdFound) {
+	static raQueue q;
+	static char    file[RA_QUEUE_BYTES];
+	char* const    text   = (char*)(CARDENGINEI_ARM9_RA_DEFS_BUFFERED_LOCATION
+	                                + CARDENGINEI_ARM9_RA_DEFS_HEADER);
+	u32* const     length = (u32*)(CARDENGINEI_ARM9_RA_DEFS_BUFFERED_LOCATION + 4);
+	u32            in = 0, out = 0, dropped = 0;
+	size_t         got;
+	FILE*          f = fopen(sdFound ? RA_QUEUE_PATH : RA_QUEUE_PATH_FAT, "rb");
+
+	if (!f) {
+		return;
+	}
+	got = fread(file, 1, sizeof(file), f);
+	fclose(f);
+	raQueueScan(&q, file, (int)got);
+
+	while (in < *length) {
+		u32 end = in, at = in, id = 0;
+		int i, queued = 0;
+
+		while (end < *length && text[end] != '\n') {
+			end++;
+		}
+		if (end < *length) {
+			end++;
+		}
+		while (at < end && text[at] >= '0' && text[at] <= '9') {
+			id = id * 10 + (u32)(text[at++] - '0');
+		}
+		if (at > in && at < end && text[at] == ':') {
+			for (i = 0; i < q.count; i++) {
+				queued |= (q.ids[i] == id);
+			}
+		}
+		if (queued) {
+			u32 tab = at, digits = at - in;
+
+			while (tab < end && text[tab] != '\t') {
+				tab++;
+			}
+			/* "#!" + id is at most as long as "id:" + a condition, so this never overtakes `in`. */
+			if (tab - in >= digits + 2) {
+				memmove(text + out + 2, text + in, digits);
+				text[out]     = '#';
+				text[out + 1] = '!';
+				out += digits + 2;
+				memmove(text + out, text + tab, end - tab);
+				out += end - tab;
+				dropped++;
+				in = end;
+				continue;
+			}
+		}
+		memmove(text + out, text + in, end - in);
+		out += end - in;
+		in = end;
+	}
+	text[out] = 0;
+	*length   = out;
+	if (dropped) {
+		raWifiLog("waiting to send  %lu, not tested again\n", (unsigned long)dropped);
+	}
+}
+
 static bool raWifiCacheLoad(bool sdFound) {
 	char   path[96];
 	FILE*  file;
@@ -2175,12 +2240,19 @@ static bool raWifiCacheLoad(bool sdFound) {
 	size = ftell(file);
 	fseek(file, 0, SEEK_SET);
 
-	if (size > 0
-	 && size < (long)(CARDENGINEI_ARM9_RA_DEFS_MAX - CARDENGINEI_ARM9_RA_DEFS_HEADER - 1)) {
+	if (size > 0) {
 		u8* text = (u8*)(CARDENGINEI_ARM9_RA_DEFS_BUFFERED_LOCATION
 		                 + CARDENGINEI_ARM9_RA_DEFS_HEADER);
 
+		/* An older RA Sync could write more than fits: keep the whole records that do. */
+		const bool cut = size > (long)CARDENGINEI_ARM9_RA_DEFS_TEXT_MAX;
+		if (cut) {
+			size = CARDENGINEI_ARM9_RA_DEFS_TEXT_MAX;
+		}
 		if (fread(text, 1, size, file) == (size_t)size) {
+			while (cut && size > 0 && text[size - 1] != '\n') {
+				size--;
+			}
 			text[size] = 0;
 			*(u32*)(CARDENGINEI_ARM9_RA_DEFS_BUFFERED_LOCATION + 4) = (u32)size;
 			*(u32*)CARDENGINEI_ARM9_RA_DEFS_BUFFERED_LOCATION = CARDENGINEI_ARM9_RA_DEFS_MAGIC;
@@ -2189,6 +2261,7 @@ static bool raWifiCacheLoad(bool sdFound) {
 	}
 	fclose(file);
 	if (ok) {
+		raWifiDropQueued(sdFound);
 		raWifiLog("\x1b[32mcached set       %ld bytes for this ROM\x1b[37m\n", size);
 	}
 	return ok;

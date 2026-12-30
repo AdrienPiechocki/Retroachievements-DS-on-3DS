@@ -423,7 +423,7 @@ static u8 ra_rc_frame_parts(u8 parts, u8 cost, u8 room) {
     from tens to a few hundred characters. tools/ra_reader_test.c pins the two numbers against
     each other so raising one without the other fails on the host.
 */
-#define RA_DEFS_MAX_LINES 128
+#define RA_DEFS_MAX_LINES 200
 
 /*
     The split definitions, and how far activation has got through them.
@@ -486,8 +486,6 @@ static u8    defOrder[RA_DEFS_MAX_LINES];
     Refused rather than attempted when the largest free block is under this, for the same reason.
     Measured on that definition: about 16 bytes of arena per character.
 */
-#define RA_RC_PARSE_RESERVE  2048
-#define RA_RC_PARSE_PER_CHAR 18
 static u8    activatedCount;
 static int   defFirstError;
 
@@ -1031,6 +1029,12 @@ static raViewerEntry* ra_viewer_add(char* base, char* record, u8 flags) {
 	int            tab = 0;
 
 	if (v->count >= RA_VIEWER_MAX_ENTRIES) {
+		/* Not listed, but still cut: rcheevos needs the condition terminated. */
+		for (p = record; *p; p++) {
+			if (*p == '\t') {
+				*p = 0;
+			}
+		}
 		return 0;
 	}
 	e = &v->entry[v->count];
@@ -1606,8 +1610,7 @@ static u8 ra_rc_activate_next(raSnapshot* snapshot) {
 		    initMaxLines is what says whether that held.
 		*/
 		startLine = RA_VCOUNT;
-		if (ra_alloc_largest() < RA_RC_PARSE_RESERVE
-		                         + RA_RC_PARSE_PER_CHAR * strlen(defLines[line])) {
+		if (ra_alloc_largest() < CARDENGINEI_ARM9_RA_PARSE_NEED(strlen(defLines[line]))) {
 			one = RC_OUT_OF_MEMORY;
 		} else {
 			one = rc_runtime_activate_achievement(
