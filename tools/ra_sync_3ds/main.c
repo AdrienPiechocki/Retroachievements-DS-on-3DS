@@ -128,6 +128,98 @@ static bool writeFile(const char* path, const char* data, size_t length) {
 	return (fclose(f) == 0) && ok;
 }
 
+/*
+    Les jeux à ne plus interroger : inconnus de RetroAchievements, sans succès, ou dont tous les
+    succès sont passés. Une ligne « taille<TAB>hash<TAB>nom » ; hash « - » quand il n'y a pas de
+    liste. R maintenu au lancement oublie ce fichier.
+*/
+#define SKIP_FILE CACHE_DIR "/skip.txt"
+
+static bool isSettled(const char* name, long size) {
+	char line[700];
+	bool found = false;
+	FILE* f = fopen(SKIP_FILE, "r");
+
+	if (!f) {
+		return false;
+	}
+	while (!found && fgets(line, sizeof(line), f)) {
+		long was = 0;
+		char hash[33], cache[160];
+		int at = 0;
+
+		line[strcspn(line, "\r\n")] = 0;
+		if (sscanf(line, "%ld\t%32[^\t]\t%n", &was, hash, &at) != 2 || !at
+		 || was != size || strcmp(line + at, name)) {
+			continue;
+		}
+		snprintf(cache, sizeof(cache), CACHE_DIR "/%s.txt", hash);
+		found = !strcmp(hash, "-") || !access(cache, F_OK);
+	}
+	fclose(f);
+	return found;
+}
+
+static void settle(const char* name, long size, const char* hash) {
+	FILE* f = fopen(SKIP_FILE, "a");
+
+	if (f) {
+		fprintf(f, "%ld\t%s\t%s\n", size, hash, name);
+		fclose(f);
+	}
+}
+
+/*
+    Un succès envoyé devient « obtenu » (#!id, sans condition) dans les listes gardées : un jeu qui
+    n'est plus interrogé ne doit pas continuer à le tester.
+*/
+static void markEarned(u32 id) {
+	static char text[BLOCK_MAX + 1];
+	DIR* dir = opendir(CACHE_DIR);
+	struct dirent* entry;
+	char key[16];
+	const size_t keyLength = (size_t)snprintf(key, sizeof(key), "%lu:", (unsigned long)id);
+
+	while (dir && (entry = readdir(dir))) {
+		const size_t length = strlen(entry->d_name);
+		char path[400];
+		char* at;
+		char* tab;
+		size_t got;
+		FILE* f;
+
+		if (length != 36 || strcmp(entry->d_name + 32, ".txt")) {
+			continue;
+		}
+		snprintf(path, sizeof(path), CACHE_DIR "/%s", entry->d_name);
+		if (!(f = fopen(path, "rb"))) {
+			continue;
+		}
+		got = fread(text, 1, BLOCK_MAX, f);
+		fclose(f);
+		text[got] = 0;
+		for (at = text; at && strncmp(at, key, keyLength); at = strchr(at, '\n'), at = at ? at + 1 : NULL) {
+		}
+		if (!at) {
+			continue;
+		}
+		tab = at + strcspn(at, "\t\n");
+		/* « #!id » est plus court que « id:condition » : la ligne ne fait que raccourcir. */
+		if ((size_t)(tab - at) < keyLength + 1) {
+			continue;
+		}
+		memmove(at + 2, at, keyLength - 1);
+		at[0] = '#';
+		at[1] = '!';
+		memmove(at + 2 + keyLength - 1, tab, (size_t)(text + got - tab));
+		got -= (size_t)(tab - (at + 2 + keyLength - 1));
+		writeFile(path, text, got);
+	}
+	if (dir) {
+		closedir(dir);
+	}
+}
+
 /* True when the server answered about this unlock, whatever it said. */
 static bool award(u32 id, u32 when, int hardcore) {
 	char query[400], signature[40], offset[24] = "";
@@ -148,10 +240,14 @@ static bool award(u32 id, u32 when, int hardcore) {
 	}
 	if (raNetJsonTrue(body, "Success")) {
 		printf("  %lu : envoye\n", (unsigned long)id);
+		markEarned(id);
 	} else {
 		char error[120] = "";
 		raNetJsonString(body, "Error", error, sizeof(error));
 		printf("  %lu : refuse. %s\n", (unsigned long)id, error);
+		if (strstr(error, "already")) {
+			markEarned(id);
+		}
 	}
 	return true;
 }
@@ -460,6 +556,9 @@ static void pickField(const raPick* p, int n, char* out, size_t size) {
 	out[o] = 0;
 }
 
+static PrintConsole topConsole, bottomConsole;
+
+/* Sur l'écran du bas (40 colonnes) : le journal reste affiché en haut. */
 static void pickScreen(const char* name) {
 	int list[256], n = 0, at = 0, top = 0, full = 0, i;
 
@@ -472,6 +571,8 @@ static void pickScreen(const char* name) {
 		return;
 	}
 	hidSetRepeatParameters(20, 4);
+	printf("  choix sur l'ecran du bas\n");
+	consoleSelect(&bottomConsole);
 	consoleClear();
 	while (aptMainLoop()) {
 		char title[48], points[8], text[200];
@@ -480,24 +581,24 @@ static void pickScreen(const char* name) {
 		if (at < top) {
 			top = at;
 		}
-		if (at >= top + 18) {
-			top = at - 17;
+		if (at >= top + 17) {
+			top = at - 16;
 		}
-		printf("\x1b[1;1H%.49s\x1b[K\n", name);
-		printf("Suivis %lu/%d Texte %lu/%lu Mem %lu/%dK\x1b[K\n", (unsigned long)pickOn, RA_PICK_LINES,
+		printf("\x1b[1;1H%.39s\x1b[K\n", name);
+		printf("Suivis %lu/%d Texte %lu/%lu\x1b[K\nMemoire %lu/%dK\x1b[K\n", (unsigned long)pickOn, RA_PICK_LINES,
 		       (unsigned long)pickBytes, (unsigned long)RA_TEXT_MAX,
 		       (unsigned long)((pickMemory + 1023) / 1024), RA_MEM_MAX / 1024);
 		printf("%s\x1b[K\n", !full ? "" : (pickOn >= RA_PICK_LINES)
 		       ? "MAXIMUM DE SUCCES : decoche un autre"
 		       : (pickBytes + picks[list[at]].length > RA_TEXT_MAX)
 		       ? "PLUS DE TEXTE : decoche un autre" : "PLUS DE MEMOIRE : decoche un autre");
-		for (i = top; i < top + 18; i++) {
+		for (i = top; i < top + 17; i++) {
 			if (i >= n) {
 				printf("\x1b[K\n");
 				continue;
 			}
 			pickField(&picks[list[i]], 1, title, sizeof(title));
-			printf("%c[%c] %-36.36s %4lu.%luK\x1b[K\n", i == at ? '>' : ' ', picks[list[i]].on ? 'x' : ' ',
+			printf("%c[%c] %-27.27s %3lu.%luK\x1b[K\n", i == at ? '>' : ' ', picks[list[i]].on ? 'x' : ' ',
 			       title, (unsigned long)(picks[list[i]].memory / 1024),
 			       (unsigned long)(picks[list[i]].memory % 1024 * 10 / 1024));
 		}
@@ -508,7 +609,7 @@ static void pickScreen(const char* name) {
 			printf("\x1b[%d;1H\x1b[2K", i);
 		}
 		printf("\x1b[23;1H%s pts - %.150s", points, text);
-		printf("\x1b[29;1HA cocher Y max X vider <> page START valider");
+		printf("\x1b[29;1HA cocher   Y completer   X vider\x1b[30;1H<> page    START valider");
 		show();
 		do {
 			show();
@@ -536,12 +637,13 @@ static void pickScreen(const char* name) {
 		}
 		if (repeat & KEY_UP)    at--;
 		if (repeat & KEY_DOWN)  at++;
-		if (repeat & KEY_LEFT)  at -= 18;
-		if (repeat & KEY_RIGHT) at += 18;
+		if (repeat & KEY_LEFT)  at -= 17;
+		if (repeat & KEY_RIGHT) at += 17;
 		if (at < 0)  at = 0;
 		if (at >= n) at = n - 1;
 	}
 	consoleClear();
+	consoleSelect(&topConsole);
 }
 #endif
 
@@ -576,7 +678,7 @@ static u32 pickSet(char* block, const char* hash, const char* name, int choose) 
 	return length;
 }
 
-static void fetchSet(const char* romPath, const char* name) {
+static void fetchSet(const char* romPath, const char* name, long size) {
 	static char       block[BLOCK_MAX + 1];
 	static raPatch    patch;
 	static u32        skip[SKIP_MAX];
@@ -586,6 +688,7 @@ static void fetchSet(const char* romPath, const char* name) {
 	int count = 0;
 	long status = 0;
 	u32 length;
+	int chosen = 0;
 
 	printf("\n%.38s\n", name);
 	show();
@@ -598,6 +701,7 @@ static void fetchSet(const char* romPath, const char* name) {
 		return;
 	}
 	if (!game) {
+		settle(name, size, "-");
 		printf("  inconnu de RetroAchievements\n");
 		return;
 	}
@@ -617,6 +721,11 @@ static void fetchSet(const char* romPath, const char* name) {
 	raPatchFinish(&patch);
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 	/* A cut or refused reply must not replace a good cache. */
+	if (status == 200 && !patch.cutShort && !patch.used && !patch.dropped) {
+		settle(name, size, "-");
+		printf("  sans succes dispo\n");
+		return;
+	}
 	if (status != 200 || patch.cutShort || !patch.used) {
 		printf("  liste non recue, ancienne gardee\n");
 		return;
@@ -645,6 +754,8 @@ static void fetchSet(const char* romPath, const char* name) {
 		if (pass) {
 			const int choose = !fits;
 
+			chosen = choose;
+
 			pickShorten();   /* repart de zéro */
 			if (!choose) {
 				for (i = 0; i < pickCount; i++) {
@@ -662,13 +773,16 @@ static void fetchSet(const char* romPath, const char* name) {
 		}
 		if (patch.dropped) {
 			printf("  %u succes sans place\n", patch.dropped);
+		} else if (!chosen) {
+			settle(name, size, hash);   /* tous passent */
 		}
 	} else {
 		printf("  ecriture impossible\n");
 	}
 }
 
-static void fetchAll(void) {
+static void fetchAll(bool all) {
+	int skipped = 0;
 	DIR* dir = opendir(ROM_DIR);
 	struct dirent* entry;
 
@@ -677,6 +791,9 @@ static void fetchAll(void) {
 		return;
 	}
 	mkdir(CACHE_DIR, 0777);
+	if (all) {
+		remove(SKIP_FILE);
+	}
 	while ((entry = readdir(dir))) {
 		const size_t length = strlen(entry->d_name);
 		char path[600];
@@ -685,10 +802,22 @@ static void fetchAll(void) {
 			continue;
 		}
 		snprintf(path, sizeof(path), ROM_DIR "/%s", entry->d_name);
-		fetchSet(path, entry->d_name);
+		{
+			struct stat info;
+			const long size = stat(path, &info) ? 0 : (long)info.st_size;
+
+			if (isSettled(entry->d_name, size)) {
+				skipped++;
+				continue;
+			}
+			fetchSet(path, entry->d_name, size);
+		}
 		show();
 	}
 	closedir(dir);
+	if (skipped) {
+		printf("\n%d jeu(x) deja regle(s), non reverifie(s)\n", skipped);
+	}
 }
 
 static void runSync(void) {
@@ -711,7 +840,12 @@ static void runSync(void) {
 	if (login(&config)) {
 		printf("Compte : %s\n\n", user);
 		sendQueue();
-		fetchAll();
+#ifdef __3DS__
+		hidScanInput();
+		fetchAll((hidKeysHeld() & KEY_R) != 0);
+#else
+		fetchAll(false);
+#endif
 		printf("\nTermine.\n");
 	}
 	curl_easy_cleanup(curl);
@@ -723,10 +857,12 @@ int main(void) {
 	u32* socket;
 
 	gfxInitDefault();
-	consoleInit(GFX_TOP, NULL);
+	consoleInit(GFX_BOTTOM, &bottomConsole);
+	consoleInit(GFX_TOP, &topConsole);
+	gfxSetDoubleBuffering(GFX_BOTTOM, false);
 	/* La console écrit dans une seule image : en alterner deux fait clignoter. */
 	gfxSetDoubleBuffering(GFX_TOP, false);
-	printf("RA Sync\n\n");
+	printf("RA Sync\nR maintenu : tout reverifier\n\n");
 	socket = memalign(0x1000, 0x100000);
 	if (socket && R_SUCCEEDED(socInit(socket, 0x100000))) {
 		runSync();

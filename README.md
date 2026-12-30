@@ -1,130 +1,283 @@
-<p align="center">
-   <img src="logo.png">
-</p>
+# RetroAchievements sur une Old 2DS
 
-# nds-bootstrap-ra
+Des succès RetroAchievements pour les jeux DS joués en natif sur une Old 2DS, gagnés hors ligne et
+envoyés ensuite avec une petite application 3DS, **RA Sync**. Softcore uniquement.
 
-**A fork of [nds-bootstrap](https://github.com/DS-Homebrew/nds-bootstrap) that adds
-RetroAchievements support on real DS hardware.**
+État au 30 décembre 2026. Projet expérimental : garde une copie du nds-bootstrap d'origine.
 
-This is *not* the upstream project. It tracks `DS-Homebrew/nds-bootstrap` and adds
-one thing on top: achievements that unlock against the RetroAchievements servers
-while you play on the console, with no emulator involved. Development and testing
-happen on a Nintendo 3DS running DS games natively in DS mode.
+Les scripts `installer*.sh` et `journaux.sh`, le fichier `ra.cfg` rempli et les binaires compilés sont
+dans un dossier de travail à part (`2ds-ra`), **qui n'est pas dans ce dépôt**.
 
-**The RetroAchievements support targets the 3DS family only.** On a DSi, or on a DS
-through a flashcard, this fork behaves exactly like upstream: no reader, no overlay, and
-no VCOUNT interrupt forced on. That is a deliberate scope decision, not a limitation
-waiting to be lifted — the two things this fork does to a running game are the kind that
-surface as intermittent oddities rather than crashes, and no other console has been
-tested. See [docs/retroachievements.md](docs/retroachievements.md) for the reasoning.
+## Sommaire
 
-If you want plain nds-bootstrap, use
-[the upstream project](https://github.com/DS-Homebrew/nds-bootstrap) instead —
-it is maintained, this fork is experimental.
+1. [Fonctionnement](#fonctionnement)
+2. [Contenu des dossiers](#contenu-des-dossiers)
+3. [Installation](#installation)
+4. [Utilisation](#utilisation)
+5. [Limites et problèmes connus](#limites-et-problèmes-connus)
+6. [Compilation et tests](#compilation-et-tests)
+7. [Notes techniques](#notes-techniques)
+8. [Historique des problèmes](#historique-des-problèmes)
+9. [BreadBox](#breadbox-gbgbcgbanesps1)
+10. [Licence et crédits](#licence-et-crédits)
 
-## What the fork adds
+## Fonctionnement
 
-nds-bootstrap is not an emulator: it loads a DS ROM and runs it natively, with a
-**cardengine** injected into the game's own address space. That injected code is
-what makes RetroAchievements possible here — reading the game's RAM is just a
-pointer dereference.
+```
+RA Sync (3DS)  ── télécharge les listes ──►  _nds/nds-bootstrap/ra/<hash>.txt
+                                                      │
+Jeu DS (nds-bootstrap modifié)  ◄── lit la liste ─────┘
+       │  succès gagné
+       ▼
+sd:/ra_unlocks.txt  ──►  RA Sync  ──►  retroachievements.org
+```
 
-The work is split into four deliberately separate modules:
+Le code vient du fork [BulbaTrainerYT/Retroachievements-DS-on-3DS](https://github.com/BulbaTrainerYT/Retroachievements-DS-on-3DS),
+lui-même basé sur [nds-bootstrap](https://github.com/DS-Homebrew/nds-bootstrap) (GPL-3.0). Les succès
+sont évalués par [rcheevos](https://github.com/RetroAchievements/rcheevos) 12.4.0 pendant le jeu.
 
-| Module | Responsibility | Status |
-| --- | --- | --- |
-| `ra_reader` | Read the game's RAM every frame: a watchlist with pointer chains, re-resolved each frame. Knows nothing about RetroAchievements. | working on hardware |
-| `ra_overlay` | Draw a notification over the running game. Knows nothing about RetroAchievements either. | working, needs a real font |
-| `ra_client` | Wrap `rcheevos`' `rc_client`; evaluate conditions, fire unlocks. | not started |
-| `ra_net` | HTTP(S) transport to the RA servers. | not started |
+Pourquoi hors ligne : avec la synchronisation Wi-Fi au lancement du fork (`sync=1`), Chrono Trigger
+bouclait sur la cinématique du pendentif. Avec `sync=0`, la radio n'est jamais allumée et la scène
+passe.
 
-Current state, what to do next, how to observe the reader on hardware, and the open
-design questions are all in **[docs/retroachievements.md](docs/retroachievements.md)** —
-start with *Where this stands, and what to do next* at the top of it.
+## Contenu des dossiers
 
-`RA_READER_ENABLED` in `retail/common/include/ra.h` is a kill switch: set it to
-`0` and the cardengine behaves exactly like upstream.
+### `2ds-ra` (hors dépôt : outils et fichiers à installer)
 
-## Base functionality
+| Élément | Rôle |
+| --- | --- |
+| `installer.sh` | installe le lanceur et `ra.cfg` sur la console |
+| `installer-app.sh` | copie RA Sync sur la console |
+| `journaux.sh` | récupère les journaux et les listes de succès |
+| `installer-breadbox.sh` | installe BreadBox avec succès |
+| `ra.cfg` | identifiants et réglages. **Contient le mot de passe : ne jamais le publier** |
+| `corrige/nds-bootstrap-release.nds` | lanceur actuel |
+| `corrige/nds-bootstrap-stable.nds` | version précédente |
+| `app/` | RA Sync (`.cia`, `.3dsx`) et certificats |
+| `sauvegarde/` | nds-bootstrap d'origine et sauvegardes de jeux |
+| `telechargement/` | version du fork téléchargée, avant modifications |
+| `essais/`, `essai-*.patch` | versions de test et pistes abandonnées |
+| `journaux/` | journaux récupérés, un dossier par date |
+| `BreadBox-RA-*.cia` | versions de BreadBox |
 
-Everything upstream does still works, since this fork only adds to it. In short:
-DS/DSi ROMs and homebrew run natively from an SD card on DSi/3DS through CFW, or
-through flashcards on a DS. Saving is supported (`.sav`, or `.pub`/`.prv` for
-DSiWare), as are cheats and faster load times than a real cartridge on games that
-support them. Anti-piracy patches can be supplied as IPS files but are not
-included here.
+### Ce dépôt (code source, branche `2ds`)
 
-B4DS mode — nds-bootstrap running on DS-mode flashcards with locked SCFG, or on a
-DS Phat/Lite — supports most DS ROMs that work on DSi/3DS. The RetroAchievements
-work currently targets the DSi-capable `cardenginei` path only.
+| Chemin | Rôle |
+| --- | --- |
+| `retail/arm9/source/ra_wifi.c` | lanceur : charge la liste du jeu |
+| `retail/cardenginei/arm9_ra/` | évaluation des succès pendant le jeu |
+| `retail/cardenginei/arm7/` | écriture de la file sur la carte |
+| `retail/cardenginei/arm9_igm/` | menu en jeu, page des succès |
+| `retail/common/include/locations.h` | emplacements et tailles mémoire |
+| `tools/ra_sync_3ds/` | RA Sync |
+| `tools/ra.example.cfg` | modèle commenté de `ra.cfg` |
+| `docs/retroachievements.md`, `docs/devlogs/` | documentation du fork d'origine (en anglais) |
 
-For upstream ROM compatibility questions, consult the upstream project; this fork
-does not maintain a separate compatibility list, and any ROM issue you hit should
-be reproduced against upstream before reporting it here.
+## Installation
 
-## Compiling
+Il faut une 2DS avec CFW, TWiLight Menu++, FBI et ftpd. Les jeux DS vont dans `sd:/roms/nds/`
+(les sous-dossiers ne sont pas parcourus par RA Sync).
 
-You need devkitARM with the Nintendo DS libraries. **The toolchain version
-matters:** this builds against **libnds 1.8.0** (devkitARM r65, as pinned by
-`devkitpro/devkitarm:20241104`). libnds 2.x removed `nds/fifocommon.h`,
-`nds/fifomessages.h`, `nds/arm7/clock.h` and `sec_t`, all of which are used here,
-so a current toolchain will not build this.
-
-1. Install devkitPro's `pacman` as described on the
-   [devkitPro wiki](https://devkitpro.org/wiki/Getting_Started), then install the
-   DS libraries:
+1. Remplir `username=` et `password=` dans `ra.cfg`, en partant de
+   [`tools/ra.example.cfg`](tools/ra.example.cfg). Garder `sync=0`.
+2. Sur la console, lancer **ftpd** et noter son adresse IP.
+3. Sur le PC, depuis `2ds-ra` (sans ces scripts, voir ci-dessous) :
+   ```sh
+   ./installer.sh <IP>
+   ./installer-app.sh <IP>
    ```
-   sudo dkp-pacman -S nds-dev
-   ```
-   (the command varies by OS; `sudo` may not be needed, and it may be plain
-   `pacman`)
-2. Clone this repository and enter it:
-   ```
-   git clone https://github.com/Bakkerrrs/nds_bootstrap_ra.git
-   cd nds_bootstrap_ra
-   ```
-3. Build the `lzss` **host** tool into your PATH — without it every `.lz77` target
-   fails with `Error 127`:
-   ```
-   gcc lzss.c -o /usr/local/bin/lzss
-   ```
-   On Windows it must instead be `lzss.exe` in the repository root.
-4. Build:
-   ```
-   make
-   ```
-   Output lands in `retail/bin/` and `hb/bin/`. Use `make package-nightly` to
-   collect both into `bin/`.
+4. Fermer ftpd, puis installer `sd:/cias/ra-sync.cia` avec **FBI**.
 
-**Build serially.** `make -j` races: sub-makes link before their dependencies
-exist, giving errors like `cannot find arm9mpu_reset.o` or `cannot find my_fat.o`.
+Les trois scripts acceptent aussi le dossier de la carte SD montée à la place de l'IP
+(`PORT=` change le port FTP, 5000 par défaut).
 
-## Frontends
+Sans les scripts, copier à la main sur la carte SD, après avoir sauvegardé l'original :
 
-A frontend is not required — nds-bootstrap reads its parameters from an ini file —
-but it is strongly recommended.
+| Fichier compilé | Destination |
+| --- | --- |
+| `retail/bin/nds-bootstrap.nds` | `_nds/nds-bootstrap-release.nds` |
+| `ra.cfg` rempli | `_nds/nds-bootstrap/` |
+| `tools/ra_sync_3ds/out/ra-sync.cia` | `cias/`, puis FBI |
+| un fichier `cacert.pem` (certificats racine) | `3ds/ra-sync/` |
 
-[TWiLight Menu++](https://github.com/DS-Homebrew/TWiLightMenu) configures
-nds-bootstrap automatically, with per-game settings.
-[Forwarders](https://wiki.ds-homebrew.com/ds-index/forwarders) let you launch
-games straight from the DSi or 3DS HOME Menu; hold <kbd>Y</kbd> while loading one
-to edit its per-game settings.
+**Revenir au nds-bootstrap d'origine :** `./installer.sh <IP> restaurer`.
+La première sauvegarde (`sauvegarde/nds-bootstrap-release.nds`) n'est jamais écrasée.
 
-Both were built for upstream nds-bootstrap. They work with this fork because the
-ini format is unchanged, but nothing here is coordinated with them.
+**Installer une version de test :** `NDS=essais/essaiC.nds ./installer.sh <IP>`.
 
-## Licence and attribution
+## Utilisation
 
-GPL-3.0, inherited from nds-bootstrap — see [LICENSE](LICENSE). All upstream
-copyright notices in the source files are kept intact, as the licence requires.
+### Au quotidien
 
-This fork is built on [nds-bootstrap](https://github.com/DS-Homebrew/nds-bootstrap)
-by the DS-Homebrew project and its contributors; see the upstream repository for
-its authorship and credits. It also uses devkitARM and libnds from
-[devkitPro](https://devkitpro.org), and intends to use
-[rcheevos](https://github.com/RetroAchievements/rcheevos) (also GPL) for
-achievement evaluation.
+1. Lancer **RA Sync** (avec Internet) : elle envoie les succès gagnés et prépare les listes.
+2. Jouer normalement depuis TWiLight Menu++, sans Wi-Fi.
+3. Relancer RA Sync de temps en temps.
 
-Not affiliated with or endorsed by RetroAchievements, DS-Homebrew, or Nintendo.
-Intended for use with games you own.
+Un succès gagné est écrit sur la carte environ une demi-seconde après (30 images). On peut ensuite
+quitter avec HOME. La page des succès est accessible dans le menu en jeu de nds-bootstrap.
+
+### RA Sync
+
+- Le journal est sur l'écran du haut, la liste à cocher sur celui du bas. START quitte à la fin.
+- Les jeux réglés ne sont plus interrogés : inconnus de RetroAchievements, sans succès, ou dont tous
+  les succès passent. La liste est dans `_nds/nds-bootstrap/ra/skip.txt`.
+- **Maintenir R au lancement, jusqu'au début de la vérification des jeux, fait tout revérifier.**
+  Nécessaire après un ajout de succès sur le site, ou un déblocage sur un autre appareil.
+
+### Quand la liste d'un jeu est trop grande
+
+RA Sync essaie dans cet ordre :
+
+1. la liste complète ;
+2. une version courte, sans titres ni descriptions (« en version courte » dans le journal) ;
+3. une liste à cocher, si tout ne tient toujours pas.
+
+| Touche | Action |
+| --- | --- |
+| Haut / Bas | se déplacer |
+| Gauche / Droite | changer de page |
+| A | cocher ou décocher |
+| Y | cocher tout ce qui tient encore, dans l'ordre de la liste |
+| X | tout décocher |
+| START | valider |
+
+La première fois, les succès sont cochés dans l'ordre du jeu. Le choix est gardé dans
+`ra/<hash>.sel`. Quand un succès choisi est obtenu, sa place est remplie automatiquement par les
+suivants.
+
+L'en-tête montre les trois limites : nombre (200), texte (29 431 octets) et mémoire (128 Ko). La
+colonne de droite donne la mémoire de chaque succès.
+
+### Récupérer les journaux
+
+```sh
+./journaux.sh <IP>
+```
+
+## Limites et problèmes connus
+
+| Limite | Détail |
+| --- | --- |
+| Softcore seulement | le serveur ne reconnaît pas ce client en hardcore et classe les succès en softcore |
+| 200 succès actifs par jeu | le menu en jeu n'en affiche que 128 |
+| Texte et mémoire | les grands jeux ne sont pas suivis en entier (voir ci-dessous) |
+| Condition de plus de 32 768 caractères | succès absent de RA Sync, sans message dédié |
+| Fenêtre de notification | désactivée tant que `overlay_games=` est vide dans `ra.cfg` |
+| Date du succès | c'est celle du **début de la partie**, pas du moment où il est gagné (lire l'horloge en jeu figeait Ketsui) |
+
+Mesures sur PC avec la version courte : Chrono Trigger et Pokémon Ranger : Shadows of Almia tiennent
+en entier ; Animal Crossing, 39 succès sur 157 dans l'ordre ; Phoenix Wright, 72 sur 141.
+
+### Animal Crossing : Wild World
+
+Désactiver **la lecture asynchrone de la carte** (« Async card read ») dans les réglages par jeu de
+TWiLight Menu++. Sinon le jeu plante au démarrage (écran blanc ou rouge), même avec le
+nds-bootstrap officiel testé sans succès.
+
+### Pokémon Ranger : Guardian Signs
+
+Les quatre succès de rang S (70, 140, 210 et 281 Pokémon) font environ 40 500 caractères chacun et ne
+peuvent pas être suivis sur la console.
+
+Contournement envisagé, **non essayé** : charger la sauvegarde `.sav` dans un émulateur PC connecté à
+RetroAchievements et y faire la capture qui franchit le palier.
+
+### Pas encore vérifié sur console
+
+- la liste sur l'écran du bas et le saut des jeux réglés ;
+- la limite de 200 succès, le bouton Y et le remplissage automatique ;
+- « Lightest of Accomplishments » (Ranger : Guardian Signs) en jeu.
+
+## Compilation et tests
+
+La compilation exige **libnds 1.8.0** : image `devkitpro/devkitarm:20241104`. Il faut aussi un
+binaire `lzss` statique, compilé depuis `lzss.c`, dans un dossier à part (`$OUTILS`).
+
+```sh
+# à la racine du dépôt, sous-modules récupérés : git submodule update --init --recursive
+gcc -static lzss.c -o "$OUTILS/lzss"
+
+# Lanceur et RA Sync (.3dsx)
+podman --cgroup-manager=cgroupfs run --rm --cgroups=disabled --network=none \
+  -v "$PWD:/src:Z" -v "$OUTILS:/hostbin:ro,Z" -w /src docker.io/devkitpro/devkitarm:20241104 \
+  sh -c 'PATH=$PATH:/hostbin; make RA_LAUNCHER_WIFI=2 && sh tools/ra_sync_3ds/build.sh'
+
+# RA Sync (.cia), après la commande précédente
+MAKEROM=<chemin de makerom> BANNERTOOL=<chemin de bannertool> sh tools/ra_sync_3ds/build-cia.sh
+
+# Tests sur PC
+bash tools/ra_reader_test.sh
+```
+
+Ne pas utiliser `make -j`. Le lanceur sort en `retail/bin/nds-bootstrap.nds`, à
+renommer `nds-bootstrap-release.nds`, et RA Sync dans `tools/ra_sync_3ds/out/`.
+
+## Notes techniques
+
+### Fichiers sur la carte SD
+
+| Chemin | Contenu |
+| --- | --- |
+| `_nds/nds-bootstrap-release.nds` | lanceur utilisé par TWiLight |
+| `_nds/nds-bootstrap/ra.cfg` | configuration |
+| `_nds/nds-bootstrap/ra/<hash>.txt` | liste du jeu : `id:condition<TAB>titre<TAB>points<TAB>description`, ou `#!id` si obtenu |
+| `_nds/nds-bootstrap/ra/<hash>.sel` | succès cochés |
+| `_nds/nds-bootstrap/ra/skip.txt` | jeux à ne plus interroger |
+| `ra_unlocks.txt` | file d'envoi, 3072 octets ; remplie de zéros quand elle est vide |
+| `ra_unlocks.bak` | copie faite avant l'envoi |
+| `ra_wifi_launcher.log` | journal du lanceur |
+| `3ds/ra-sync/` | RA Sync (`.3dsx`) et `cacert.pem` |
+
+### Mémoire
+
+- La liste chargée en jeu tient dans un bloc de 32 Ko, partagé avec le menu en jeu ; le texte est
+  limité par `CARDENGINEI_ARM9_RA_DEFS_TEXT_MAX`, utilisée par le lanceur et par RA Sync.
+- rcheevos dispose d'environ 134 Ko et ne vérifie pas ses allocations. Le cardengine contrôle la
+  place libre avant d'analyser chaque condition (`CARDENGINEI_ARM9_RA_PARSE_NEED`) et charge les
+  plus longues d'abord.
+- La version courte retire aussi les zéros en tête des adresses (résultat vérifié équivalent sur
+  quatre jeux).
+
+## Historique des problèmes
+
+| Problème | Cause et solution |
+| --- | --- |
+| Chrono Trigger : Data Abort au lancement | allocation non vérifiée : chargement du plus long au plus court et garde-fou |
+| Chrono Trigger : cinématique en boucle | Wi-Fi au lancement : jeu hors ligne (`sync=0`) et RA Sync |
+| Pokémon Ranger : transitions manquées | évaluation découpée : mémoire lue une seule fois par image |
+| Animal Crossing : écran blanc ou rouge | lecture asynchrone de la carte ; un débordement de liste a aussi été corrigé |
+| Suivre tous les succès en RAM étendue | **abandonné** : écran du haut qui clignote en continu (157 succès) |
+
+## BreadBox (GB/GBC/GBA/NES/PS1)
+
+Projet voisin, **en pause** : les succès softcore ajoutés à BreadBox. Code dans
+`~/Projets/BreadBox-ra` (branche `retroachievements`). Il utilise le même `ra.cfg` et la même file
+d'envoi.
+
+```sh
+./installer-breadbox.sh <IP>   # copie BreadBox-RA.3dsx, sans toucher au BreadBox habituel
+```
+
+| Système | État |
+| --- | --- |
+| PS1 | jeux reconnus, envoi confirmé (Xenogears) ; environ 90 % de la vitesse sur la carte du monde |
+| GBA | succès déclenché ; envoi en jeu corrigé |
+| GB / GBC | connexion et liste confirmées sur GBC |
+| NES, mode hors ligne | non essayés |
+
+La version conseillée est `BreadBox-RA-0.9.6.4.cia` (mises à jour désactivées). L'évaluation sur le
+second cœur a été abandonnée (`essai-second-coeur.patch`). Le plantage à la sortie d'un jeu terminé
+est corrigé dans le code, mais pas dans ce `.cia`.
+
+## Licence et crédits
+
+GPL-3.0, héritée de nds-bootstrap : voir [LICENSE](LICENSE).
+
+- [nds-bootstrap](https://github.com/DS-Homebrew/nds-bootstrap), par le projet DS-Homebrew et ses
+  contributeurs ;
+- le fork [Retroachievements-DS-on-3DS](https://github.com/BulbaTrainerYT/Retroachievements-DS-on-3DS) ;
+- [rcheevos](https://github.com/RetroAchievements/rcheevos), de RetroAchievements ;
+- devkitARM et libnds, de [devkitPro](https://devkitpro.org).
+
+Projet non affilié à RetroAchievements, DS-Homebrew ou Nintendo, et non approuvé par eux. À utiliser
+avec des jeux que tu possèdes.
